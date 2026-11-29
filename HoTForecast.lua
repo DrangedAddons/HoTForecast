@@ -68,10 +68,15 @@ end
 -- Spell amounts from the description
 ------------------------------------------------------------------------------
 
+-- Spells you channel (bandages: "Heals 66 damage over 6 sec") are never
+-- HoTs, though their text reads like Renew's. Learned from CHANNEL_START.
+local channelled = {}
+
 -- Returns total, duration, tick from the healing-over-time part of a
 -- description, or nil. Works per sentence: the sentence must mention healing
--- and not damage, which skips DoTs, drains and bandages ("Heals 66 damage
--- over 6 sec", a channel that breaks on damage). Regrowth:
+-- and not damage, which skips DoTs and drains. "<n> damage over" is the one
+-- use of "damage" allowed, as the amount healed: Renew is "Heals the target
+-- of 152 damage over 15 sec." Regrowth:
 -- "Heals a friendly target for 197 to 220 and another 295 over 27 sec."
 -- The last "<n> over <d> sec" in a healing sentence is the HoT part.
 local HEAL_WORDS = { heal = true, heals = true, healing = true, healed = true }
@@ -88,7 +93,7 @@ local function ParseDesc(text)
     if type(text) ~= "string" or issecret(text) or text == "" then return nil end
     local total, dur, tick
     for sentence in (text .. ". "):gmatch("(.-%.)%s") do
-        local low = sentence:lower()
+        local low = sentence:lower():gsub("(%d) damage over", "%1 over")
         if IsHealingSentence(low) then
             for t, d, unit in low:gmatch("([%d,%.]+) over ([%d%.]+) (%a+)") do
                 local secs = tonumber(d)
@@ -158,6 +163,7 @@ end
 -- Spell name if spellID is one of your HoTs. Ranks share a name, so a recast
 -- of a lower rank replaces the higher one, as the game does.
 local function HotName(spellID)
+    if channelled[spellID] then return nil end
     if not SpellAmount(spellID) then return nil end
     local ok, name = pcall(C_Spell.GetSpellName, spellID)
     if ok and type(name) == "string" and not issecret(name) then return name end
@@ -1117,9 +1123,33 @@ local function WildGrowthUnits(unit)
     return list
 end
 
+-- A channel's SUCCEEDED may come before or after CHANNEL_START, so both
+-- check: SUCCEEDED skips a channel already running, CHANNEL_START drops what
+-- SUCCEEDED just started.
+local function ChannelledNow(spellID)
+    if not UnitChannelInfo then return false end
+    local ok, _, _, _, _, _, _, _, id = pcall(UnitChannelInfo, "player")
+    return ok and id ~= nil and not issecret(id) and id == spellID
+end
+
+local function OnChannelStart(spellID)
+    if type(spellID) ~= "number" or issecret(spellID) or channelled[spellID] then return end
+    channelled[spellID] = true
+    local now = GetTime()
+    for guid, list in pairs(hots) do
+        for name, h in pairs(list) do
+            if h.spellID == spellID and now - h.start < 1 then
+                list[name] = nil
+                ShareStop(guid, spellID)
+            end
+        end
+    end
+end
+
 local function OnCastSucceeded(castGUID, spellID)
     local name = HotName(spellID)
     if not name then return end
+    if ChannelledNow(spellID) then channelled[spellID] = true return end
     if issecret(castGUID) or not castGUID then return end
     local entry = pendingCasts[castGUID]
     pendingCasts[castGUID] = nil
@@ -1195,6 +1225,7 @@ end
 f:RegisterUnitEvent("UNIT_STATS", "player")
 f:RegisterUnitEvent("UNIT_SPELLCAST_SENT", "player")
 f:RegisterUnitEvent("UNIT_SPELLCAST_SUCCEEDED", "player")
+f:RegisterUnitEvent("UNIT_SPELLCAST_CHANNEL_START", "player")
 
 f:SetScript("OnEvent", function(_, event, a1, a2, a3, a4)
     if event == "ADDON_LOADED" then
@@ -1237,6 +1268,8 @@ f:SetScript("OnEvent", function(_, event, a1, a2, a3, a4)
         OnCastSent(a2, a3, a4)
     elseif event == "UNIT_SPELLCAST_SUCCEEDED" then
         OnCastSucceeded(a2, a3)
+    elseif event == "UNIT_SPELLCAST_CHANNEL_START" then
+        OnChannelStart(a3)
     elseif event == "CHAT_MSG_ADDON" then
         OnAddonMessage(a1, a2, a3, a4)
     elseif event == "UNIT_HEALTH" then

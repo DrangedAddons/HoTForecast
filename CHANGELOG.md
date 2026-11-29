@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.0
+- Priest Renew. Its text says "Heals the target of 152 damage over 15 sec.", and the word "damage" made HoTForecast skip it as a damage spell. A heal amount written as "<n> damage over" now counts. This affects every rank, and the other classes' HoTs stay the same.
+- Bandages read the same way, so channelled spells are now kept out explicitly: anything you channel is never treated as a HoT.
+
 ## 0.11.0
 - Wild Growth. It ticks every second, and each tick heals a little less than the one before (assumed +6% down to -6% of the average, like the classic spell; Forever doesn't let addons read the real amounts).
 - Wild Growth goes on the target's whole party (in a raid, their subgroup), skipping anyone dead, offline or out of sight. In combat the 43-yard range can't be checked, so someone too far away may show it until combat ends, when the real buffs correct it.
