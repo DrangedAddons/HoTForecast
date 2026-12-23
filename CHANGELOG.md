@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.12.1
+- Much less work in the background, most of all in raids. With no HoTs up, only pet frames are still checked (for direct heals). A tick repaints the frames showing that player instead of every frame, and spell descriptions are only parsed again when their text changes.
+- A HoT shows the moment the cast goes off, not up to 0.1 sec later.
+- Sharing: when the game limits addon messages, HoTs wait and go out a moment later with the right time left. Before, they were lost, and other healers never saw them. HoTs go before Bloom amounts. `/hotf debug` shows how many were held back and how many are waiting.
+- A tick flash no longer carries on over the next player when a frame switches unit, such as your target.
+- HoTs on people you have no frame for are dropped once they run out.
+- With the forecast turned off, frames aren't scanned any more.
+- The saved cast log only notes units and frames for casts whose target name the game hides (pets in combat), or while `/hotf trace` is on.
+
 ## 0.12.0
 - Priest Renew. Its text says "Heals the target of 152 damage over 15 sec.", and the word "damage" made HoTForecast skip it as a damage spell. A heal amount written as "<n> damage over" now counts. This affects every rank, and the other classes' HoTs stay the same.
 - Bandages read the same way, so channelled spells are now kept out explicitly: anything you channel is never treated as a HoT.

@@ -37,8 +37,9 @@ local DEFAULTS = {
 local db
 local hots = {}          -- guid -> spellName -> { start, dur, total, ticks, tick, spellID, bloom }
 local pendingCasts = {}  -- castGUID -> { name = target name from SENT, unit = unit found then }
-local descCache = {}     -- spellID -> { total, dur }
+local descCache = {}     -- spellID -> { text, total, dur, tick }, no total if it's no HoT
 local overlays = setmetatable({}, { __mode = "k" }) -- button -> overlay
+local petOverlays = {}   -- the ones that draw incoming direct heals themselves (ownPred)
 local testMode = false
 
 local function Print(msg)
@@ -132,31 +133,39 @@ local function IsWildGrowth(name)
     return wgNames[name] == true
 end
 
+local spellNames = {}
+
 local function SpellNameOf(spellID)
-    local ok, n = pcall(C_Spell.GetSpellName, spellID)
-    if ok and type(n) == "string" and not issecret(n) then return n end
+    local n = spellNames[spellID]
+    if n then return n end
+    local ok
+    ok, n = pcall(C_Spell.GetSpellName, spellID)
+    if ok and type(n) == "string" and not issecret(n) and n ~= "" then
+        spellNames[spellID] = n
+        return n
+    end
     return nil
 end
 
--- Read the description fresh when possible (it follows gear and buffs),
--- else use the last good read for that rank. false = known not a HoT.
-local function SpellAmount(spellID)
+-- Read the description fresh when possible (it follows gear and buffs), else
+-- the last amount read. It's only parsed again when the text has changed.
+-- recheck: also look again at a spell already found to be no HoT.
+local function SpellAmount(spellID, recheck)
     if issecret(spellID) or type(spellID) ~= "number" then return nil end
-    if descCache[spellID] == false then return nil end
+    local c = descCache[spellID]
+    if c and not c.total and not recheck then return nil end
     local ok, text = pcall(C_Spell.GetSpellDescription, spellID)
-    if ok and type(text) == "string" and not issecret(text) and text ~= "" then
+    if ok and type(text) == "string" and not issecret(text) and text ~= "" and not (c and c.text == text) then
         local total, dur, tick = ParseDesc(text)
         if total and IsWildGrowth(SpellNameOf(spellID)) then tick = WG_TICK end
-        if total then
-            descCache[spellID] = { total = total, dur = dur, tick = tick }
-            return total, dur, tick
-        elseif not descCache[spellID] then
-            descCache[spellID] = false
-            return nil
+        if total or not c then
+            c = { text = text, total = total, dur = dur, tick = tick }
+            descCache[spellID] = c
+        else
+            c.text = text
         end
     end
-    local c = descCache[spellID]
-    if c then return c.total, c.dur, c.tick end
+    if c and c.total then return c.total, c.dur, c.tick end
     return nil
 end
 
@@ -165,9 +174,7 @@ end
 local function HotName(spellID)
     if channelled[spellID] then return nil end
     if not SpellAmount(spellID) then return nil end
-    local ok, name = pcall(C_Spell.GetSpellName, spellID)
-    if ok and type(name) == "string" and not issecret(name) then return name end
-    return nil
+    return SpellNameOf(spellID)
 end
 
 -- Cache every spellbook spell out of combat, in case descriptions can't be
@@ -185,8 +192,7 @@ local function PrewarmSpells()
                 local okI, item = pcall(SB.GetSpellBookItemInfo, j, Enum.SpellBookSpellBank.Player)
                 if okI and type(item) == "table" and type(item.spellID) == "number"
                    and not issecret(item.spellID) then
-                    descCache[item.spellID] = nil  -- re-read: gear may have changed
-                    SpellAmount(item.spellID)
+                    SpellAmount(item.spellID, true) -- gear may have changed
                 end
             end
         end
@@ -197,11 +203,16 @@ end
 -- Group roster: name -> unit, unit -> guid
 ------------------------------------------------------------------------------
 
--- Group members, then their pets.
+-- Group members, then their pets. The list is kept until the group's size or
+-- kind changes; callers must not change it.
+local groupList, groupSize
+local castList, castFor
+
 local function GroupUnits()
+    local n = IsInRaid() and GetNumGroupMembers() or 0
+    if groupList and groupSize == n then return groupList end
     local list = { "player" }
-    if IsInRaid() then
-        local n = GetNumGroupMembers()
+    if n > 0 then
         for i = 1, n do list[#list + 1] = "raid" .. i end
         list[#list + 1] = "pet"
         for i = 1, n do list[#list + 1] = "raidpet" .. i end
@@ -210,14 +221,18 @@ local function GroupUnits()
         list[#list + 1] = "pet"
         for i = 1, 4 do list[#list + 1] = "partypet" .. i end
     end
+    groupList, groupSize = list, n
     return list
 end
 
 -- Where a cast's target is looked for: the units you most likely aimed at
 -- first, then the group and pets.
 local function CastCandidates()
+    local group = GroupUnits()
+    if castFor == group then return castList end
     local list = { "target", "focus", "mouseover" }
-    for _, u in ipairs(GroupUnits()) do list[#list + 1] = u end
+    for _, u in ipairs(group) do list[#list + 1] = u end
+    castList, castFor = list, group
     return list
 end
 
@@ -333,10 +348,22 @@ local function StartHot(guid, name, spellID, start, dur, total, tick, bloomAmt)
             bloomAmt = 0
         end
     end
-    hots[guid][name] = { start = start, dur = dur, total = total, ticks = ticks,
-                         tick = tick, spellID = spellID, landed = math.min(landed, ticks),
-                         name = name, bloom = bloomAmt,
-                         decay = IsWildGrowth(SpellNameOf(spellID)) and WG_DECAY or nil }
+    local h = same and cur or { name = name, spellID = spellID }
+    h.start, h.dur, h.total, h.ticks, h.tick = start, dur, total, ticks, tick
+    h.landed, h.bloom = math.min(landed, ticks), bloomAmt
+    h.decay = IsWildGrowth(SpellNameOf(spellID)) and WG_DECAY or nil
+    hots[guid][name] = h
+end
+
+-- Drop HoTs that have run out on units no visible frame shows; painting
+-- (Forecast) clears the rest.
+local function PruneHots(now)
+    for guid, list in pairs(hots) do
+        for name, h in pairs(list) do
+            if now > h.start + h.dur + 1 then list[name] = nil end
+        end
+        if not next(list) then hots[guid] = nil end
+    end
 end
 
 -- Heal of tick k (1..ticks). Front-loaded HoTs (decay) start above the
@@ -436,7 +463,7 @@ end
 ------------------------------------------------------------------------------
 
 local PREFIX = "HoTF"
-local comm = { sent = 0, failed = 0, recv = 0, bad = 0, secret = 0, lastResult = "-" }
+local comm = { sent = 0, failed = 0, throttled = 0, recv = 0, bad = 0, secret = 0, lastResult = "-" }
 
 local function GroupChannel()
     if LE_PARTY_CATEGORY_INSTANCE and IsInGroup(LE_PARTY_CATEGORY_INSTANCE) then return "INSTANCE_CHAT" end
@@ -445,12 +472,19 @@ local function GroupChannel()
     return nil
 end
 
-local function Send(msg)
-    if not db or not db.share then return end
-    local ch = GroupChannel()
-    if not ch or not (C_ChatInfo and C_ChatInfo.SendAddonMessage) then return end
+-- Results that mean "too many messages, try again later".
+local THROTTLED = {}
+if Enum.SendAddonMessageResult then
+    for _, k in ipairs({ "AddonMessageThrottle", "ChannelThrottle" }) do
+        local v = Enum.SendAddonMessageResult[k]
+        if v ~= nil then THROTTLED[v] = true end
+    end
+end
+
+-- Returns true if the message was throttled and is worth sending again.
+local function Send(msg, ch)
     local ok, res = pcall(C_ChatInfo.SendAddonMessage, PREFIX, msg, ch)
-    local good = false
+    local good, again = false, false
     if ok then
         if issecret(res) then
             comm.lastResult = "SECRET"
@@ -458,30 +492,89 @@ local function Send(msg)
             comm.lastResult = tostring(res)
             local okEnum = Enum.SendAddonMessageResult and Enum.SendAddonMessageResult.Success
             good = res == nil or res == true or res == 0 or (okEnum ~= nil and res == okEnum)
+            again = not good and THROTTLED[res] == true
         end
     else
         comm.lastResult = "ERR " .. tostring(res):sub(1, 80)
     end
-    if good then comm.sent = comm.sent + 1 else comm.failed = comm.failed + 1 end
+    local count = good and "sent" or again and "throttled" or "failed"
+    comm[count] = comm[count] + 1
     Trace("SEND %s %s -> %s", ch, msg, comm.lastResult)
+    return again
 end
 
-local function ShareStart(guid, spellID, total, dur, tick, age)
-    local me = PlainGUID("player")
-    if not me then return end
-    Send(string.format("1;S;%s;%s;%d;%d;%.2f;%.2f;%.2f", me, guid, spellID,
-        math.floor(total + 0.5), dur, tick, math.max(0, age)))
-    local okN, nm = pcall(C_Spell.GetSpellName, spellID)
-    local b = okN and not issecret(nm) and BloomFor(nm) or 0
-    if b > 0 then
-        Send(string.format("1;B;%s;%s;%d;%d", me, guid, spellID, math.floor(b + 0.5)))
+-- The game allows a burst of about 10 messages per addon, then one a second.
+-- What it throttles waits here and goes out later with its age brought up to
+-- date. A newer message about the same HoT replaces the waiting one. HoTs go
+-- before Bloom amounts.
+local outbox = {}
+local retryPending = false
+
+local function OutboxMessage(o, me, now, pass)
+    if pass == 1 and not o.sent then
+        if o.stop then return string.format("1;R;%s;%s;%d", me, o.guid, o.spellID) end
+        return string.format("1;S;%s;%s;%d;%d;%.2f;%.2f;%.2f", me, o.guid, o.spellID,
+            math.floor(o.total + 0.5), o.dur, o.tick, math.max(0, now - o.start))
+    elseif pass == 2 and o.sent and o.bloom then
+        return string.format("1;B;%s;%s;%d;%d", me, o.guid, o.spellID, math.floor(o.bloom + 0.5))
     end
+    return nil
+end
+
+local function FlushOutbox()
+    local ch, me = GroupChannel(), PlainGUID("player")
+    if not (db and db.share and ch and me and C_ChatInfo and C_ChatInfo.SendAddonMessage) then
+        wipe(outbox)
+        return
+    end
+    local now, again = GetTime(), false
+    for i = #outbox, 1, -1 do
+        local o = outbox[i]
+        if not o.stop and now >= o.start + o.dur then table.remove(outbox, i) end
+    end
+    for pass = 1, 2 do
+        for _, o in ipairs(outbox) do
+            local msg = OutboxMessage(o, me, now, pass)
+            if msg then
+                again = Send(msg, ch)
+                if again then break end
+                if pass == 1 then o.sent = true else o.bloom = nil end
+            end
+        end
+        if again then break end
+    end
+    if not again then
+        wipe(outbox)
+        return
+    end
+    for i = #outbox, 1, -1 do
+        if outbox[i].sent and not outbox[i].bloom then table.remove(outbox, i) end
+    end
+    retryPending = true
+    C_Timer.After(1.1, function()
+        retryPending = false
+        FlushOutbox()
+    end)
+end
+
+local function Share(o)
+    if not db or not db.share or not GroupChannel() then return end
+    local at = #outbox + 1
+    for i, w in ipairs(outbox) do
+        if w.guid == o.guid and w.spellID == o.spellID then at = i break end
+    end
+    outbox[at] = o
+    if not retryPending then FlushOutbox() end
+end
+
+local function ShareStart(guid, spellID, total, dur, tick, start)
+    local b = BloomFor(SpellNameOf(spellID))
+    Share({ guid = guid, spellID = spellID, total = total, dur = dur, tick = tick, start = start,
+            bloom = b > 0 and b or nil })
 end
 
 local function ShareStop(guid, spellID)
-    local me = PlainGUID("player")
-    if not me then return end
-    Send(string.format("1;R;%s;%s;%d", me, guid, spellID))
+    Share({ guid = guid, spellID = spellID, stop = true })
 end
 
 local function OnAddonMessage(prefix, text, channel, sender)
@@ -497,9 +590,7 @@ local function OnAddonMessage(prefix, text, channel, sender)
     if caster == PlainGUID("player") then return end -- our own echo
     if not db then return end
     local spellID = tonumber(id)
-    local okN, nm = pcall(C_Spell.GetSpellName, spellID)
-    if not okN or type(nm) ~= "string" or issecret(nm) then nm = tostring(id) end
-    local key = caster .. "@" .. nm
+    local key = caster .. "@" .. (SpellNameOf(spellID) or id)
     if kind == "S" then
         local total, dur, tick, age = rest:match("^(%d+);([%d%.]+);([%d%.]+);([%d%.]+)$")
         total, dur, tick, age = tonumber(total), tonumber(dur), tonumber(tick), tonumber(age)
@@ -536,10 +627,12 @@ local function AurasReadable()
     return not InCombatLockdown()
 end
 
+local seen = {}
+
 local function SyncUnitFromAuras(unit)
     local guid = PlainGUID(unit)
     if not guid then return end
-    local seen = {}
+    wipe(seen)
     for i = 1, 40 do
         local ok, aura = pcall(C_UnitAuras.GetAuraDataByIndex, unit, i, "HELPFUL|PLAYER")
         if not ok or not aura then break end
@@ -553,7 +646,7 @@ local function SyncUnitFromAuras(unit)
                 local changed = not cur or cur.spellID ~= id or math.abs(cur.start - (exp - dur)) > 0.5
                 if total then
                     StartHot(guid, name, id, exp - dur, dur, total, tick)
-                    if changed then ShareStart(guid, id, total, dur, tick or DEFAULT_TICK, GetTime() - (exp - dur)) end
+                    if changed then ShareStart(guid, id, total, dur, tick or DEFAULT_TICK, exp - dur) end
                 end
                 seen[name] = true
             end
@@ -762,34 +855,47 @@ local function Attach(button, health, level, shapeMask, cat, predOn, ownPred)
     end
     ApplyColor(ov)
     overlays[button] = ov
+    if ownPred then petOverlays[#petOverlays + 1] = ov end
     return ov
 end
 
 -- WebbyFrames: unit frames (WebbyFrames_<unit>, live unit in .wfUnit) and the
 -- raid-style party tiles (WebbyFrames_RaidParty<i>, unit attribute). Both keep
 -- their health bar in .hp.
-local WEBBY_UNITS = { "player", "target", "targettarget", "focus", "focustarget", "pet",
-                      "party1", "party2", "party3", "party4" }
+local WEBBY_UNITS = {} -- frame name -> db.show key
+for _, u in ipairs({ "player", "target", "targettarget", "focus", "focustarget", "pet" }) do
+    WEBBY_UNITS["WebbyFrames_" .. u] = u
+end
+for i = 1, 4 do WEBBY_UNITS["WebbyFrames_party" .. i] = "party" end
+
+-- Numbered frame names, built once: the scan looks them up every second.
+local function Names(prefix, n)
+    local list = {}
+    for i = 1, n do list[i] = prefix .. i end
+    return list
+end
+local WEBBY_MINIS = Names("WebbyFrames_partypet", 4)
+local WEBBY_PET_TILES = Names("WebbyFrames_RaidPartyPet", 40)
+local WEBBY_TILES = Names("WebbyFrames_RaidParty", 40)
 
 local function AttachWebby(f, cat, ownPred, shape)
-    if not f or type(f.hp) ~= "table" or not f.hp.GetStatusBarTexture then return end
+    if not f or overlays[f] or type(f.hp) ~= "table" or not f.hp.GetStatusBarTexture then return end
     if shape == nil then shape = f.hpMaskOn and f.hpMask or nil end
-    local ov = Attach(f, f.hp, 1, shape or nil, cat, nil, ownPred)
-    if ov then Layout(ov) end
+    Attach(f, f.hp, 1, shape or nil, cat, nil, ownPred)
 end
 
 -- WebbyFrames pets beyond the main pet frame: the minis under the party
 -- frames (WebbyFrames_partypet<i>) and the raid-style pet tiles
 -- (WebbyFrames_RaidPartyPet<i>). Neither draws incoming heals.
 local function AttachWebbyPets()
-    for i = 1, 4 do
-        local m = _G["WebbyFrames_partypet" .. i]
+    for _, name in ipairs(WEBBY_MINIS) do
+        local m = _G[name]
         -- The mini's health shape mask gets its texture on the first paint;
         -- before that it would hide our bars, so wait for it.
-        if m and not overlays[m] and m.hpTex then AttachWebby(m, "pet", true, m.hpMask or false) end
+        if m and m.hpTex then AttachWebby(m, "pet", true, m.hpMask or false) end
     end
-    for i = 1, 40 do
-        local t = _G["WebbyFrames_RaidPartyPet" .. i]
+    for _, name in ipairs(WEBBY_PET_TILES) do
+        local t = _G[name]
         if not t then break end
         AttachWebby(t, "pet", true, false)
     end
@@ -805,11 +911,24 @@ end
 
 local function AttachEUIPet(b)
     if overlays[b] then return end
-    local ov = Attach(b, b._health, 3, nil, "pet", nil, true)
-    if ov then Layout(ov) end
+    Attach(b, b._health, 3, nil, "pet", nil, true)
 end
 
-local function AttachEUIPets()
+-- Look through a frame's children for pet buttons, only when their number
+-- has changed (or all is set).
+local childCount = setmetatable({}, { __mode = "k" })
+
+local function AttachPetChildren(owner, all)
+    if not owner then return end
+    local n = owner:GetNumChildren()
+    if not all and childCount[owner] == n then return end
+    childCount[owner] = n
+    for _, c in ipairs({ owner:GetChildren() }) do
+        if IsEUIPetButton(c) then AttachEUIPet(c) end
+    end
+end
+
+local function AttachEUIPets(all)
     local hdr = _G.ERFPetHeader
     if hdr then
         for i = 1, 40 do
@@ -820,23 +939,17 @@ local function AttachEUIPets()
     end
     local party = _G.ERFPartyHeader
     if not party then return end
-    local owners = { party:GetParent() } -- the container holds your own pet's button
-    for i = 1, 5 do owners[#owners + 1] = party[i] end
-    for _, o in ipairs(owners) do
-        if o then
-            for _, c in ipairs({ o:GetChildren() }) do
-                if IsEUIPetButton(c) then AttachEUIPet(c) end
-            end
-        end
-    end
+    AttachPetChildren(party:GetParent(), all) -- the container holds your own pet's button
+    for i = 1, 5 do AttachPetChildren(party[i], all) end
 end
 
 -- EllesmereUI unit frames: EllesmereUIUnitFrames_<Name>, health bar in
 -- .Health, live unit in ._euiUnit. Their incoming-heal bar is opt-in per
 -- frame (damageAbsorb._predOn); text sits at +15, so ours at +3 stays under it.
 local EUI_UNIT_FRAMES = {
-    Player = "player", Target = "target", TargetTarget = "targettarget",
-    Focus = "focus", FocusTarget = "focustarget", Pet = "pet",
+    EllesmereUIUnitFrames_Player = "player", EllesmereUIUnitFrames_Target = "target",
+    EllesmereUIUnitFrames_TargetTarget = "targettarget", EllesmereUIUnitFrames_Focus = "focus",
+    EllesmereUIUnitFrames_FocusTarget = "focustarget", EllesmereUIUnitFrames_Pet = "pet",
 }
 
 local function AttachEUIUnit(f, cat)
@@ -848,41 +961,37 @@ local function AttachEUIUnit(f, cat)
     -- EllesmereUI offers incoming heals on player, target and focus only.
     local hasPred = cat == "player" or cat == "target" or cat == "focus"
     local predOn = hasPred and ab and function() return ab._predOn and true or false end or nil
-    local ov = Attach(f, health, 3, shape, cat, predOn, cat == "pet")
-    if ov then Layout(ov) end
+    Attach(f, health, 3, shape, cat, predOn, cat == "pet")
 end
 
+local scans = 0
+
 local function ScanButtons()
+    scans = scans + 1
     for _, hname in ipairs(HEADERS) do
         local hdr = _G[hname]
         if hdr then
             for i = 1, 40 do
                 local btn = hdr[i]
                 if not btn then break end
-                local ov = Attach(btn, nil, nil, nil, "party")
-                if ov then Layout(ov) end
+                Attach(btn, nil, nil, nil, "party")
             end
         end
     end
     -- With "Show Self First/Last" the player's party frame is this static
     -- button, outside the header.
     local selfBtn = _G.ERFPartySelfButton
-    if selfBtn then
-        local ov = Attach(selfBtn, nil, nil, nil, "party")
-        if ov then Layout(ov) end
-    end
-    for _, u in ipairs(WEBBY_UNITS) do
-        AttachWebby(_G["WebbyFrames_" .. u], u:match("^party%d$") and "party" or u)
-    end
-    for i = 1, 40 do
-        local t = _G["WebbyFrames_RaidParty" .. i]
+    if selfBtn then Attach(selfBtn, nil, nil, nil, "party") end
+    for name, cat in pairs(WEBBY_UNITS) do AttachWebby(_G[name], cat) end
+    for _, name in ipairs(WEBBY_TILES) do
+        local t = _G[name]
         if not t then break end
         AttachWebby(t, "party")
     end
     for name, cat in pairs(EUI_UNIT_FRAMES) do
-        AttachEUIUnit(_G["EllesmereUIUnitFrames_" .. name], cat)
+        AttachEUIUnit(_G[name], cat)
     end
-    AttachEUIPets()
+    AttachEUIPets(scans % 10 == 1)
     AttachWebbyPets()
     -- Every frame, not just new ones: a frame attached before its addon gave
     -- it a size (EllesmereUI's pet buttons are sized on their first layout)
@@ -913,12 +1022,31 @@ end
 
 local function PaintOverlay(ov, now)
     local btn = ov.button
-    if not db.enabled or db.show[ov.cat] == false or not btn:IsVisible() then return HideOverlay(ov) end
+    if not db.enabled or db.show[ov.cat] == false or not btn:IsVisible() then
+        ov.guid, ov.prevHP = nil, nil
+        return HideOverlay(ov)
+    end
     local unit = OverlayUnit(btn)
-    if type(unit) ~= "string" or not UnitExists(unit) then return HideOverlay(ov) end
+    if type(unit) ~= "string" then unit = nil end
+    local guid = unit and PlainGUID(unit)
+    if ov.guid ~= guid then
+        -- Another unit now: its flash can't start from the old one's health.
+        ov.guid, ov.prevHP = guid, nil
+        if ov.flash:IsShown() then
+            ov.flash.anim:Stop()
+            ov.flash:Hide()
+        end
+    end
+    local direct = ov.ownPred and db.petDirect
+    -- Most frames, most of the time: nothing to draw.
+    if not (testMode or direct or (guid and (hots[guid] or pendingFlash[guid]))) then
+        ov.prevHP = nil
+        return HideOverlay(ov)
+    end
+    if not unit or not UnitExists(unit) then return HideOverlay(ov) end
 
     if testMode then
-        ov.spacer:SetMinMaxValues(0, 100); ov.spacer:SetValue(ov.ownPred and db.petDirect and 8 or 0)
+        ov.spacer:SetMinMaxValues(0, 100); ov.spacer:SetValue(direct and 8 or 0)
         ov.tick:SetMinMaxValues(0, 100); ov.tick:SetValue(10)
         ov.hot:SetMinMaxValues(0, 100); ov.hot:SetValue(20)
         ov.spacer:Show(); ov.tick:Show(); ov.hot:Show(); ov.shown = true
@@ -929,9 +1057,8 @@ local function PaintOverlay(ov, now)
         return
     end
 
-    local guid = PlainGUID(unit)
-    local amount, nextTick, nextAt = 0, 0, nil
-    if guid then amount, nextTick, nextAt = Forecast(guid, now) end
+    local amount, nextTick = 0, 0
+    if guid then amount, nextTick = Forecast(guid, now) end
 
     -- Ticks that just landed: pop the chunk they healed. Runs before the
     -- amount check so the last tick of a HoT still flashes.
@@ -954,7 +1081,6 @@ local function PaintOverlay(ov, now)
     -- tick's flash starts from here.
     ov.prevHP = UnitHealth(unit)
 
-    local direct = ov.ownPred and db.petDirect
     if amount <= 0 and not direct then return HideOverlay(ov) end
     local dead = UnitIsDeadOrGhost(unit)
     if not issecret(dead) and dead then
@@ -962,6 +1088,7 @@ local function PaintOverlay(ov, now)
         return HideOverlay(ov)
     end
 
+    local maxH = UnitHealthMax(unit)
     -- Spacer = incoming heals on the same scale as EllesmereUI reads them.
     -- Invisible behind the frame's own bar; ours (coloured) where it has none.
     local calc = ov.calc
@@ -973,10 +1100,9 @@ local function PaintOverlay(ov, now)
         if not issecret(inc) and inc == nil then inc = 0 end
         ov.spacer:SetValue(inc)
     else
-        ov.spacer:SetMinMaxValues(0, UnitHealthMax(unit))
+        ov.spacer:SetMinMaxValues(0, maxH)
         ov.spacer:SetValue(0)
     end
-    local maxH = UnitHealthMax(unit)
     ov.tick:SetMinMaxValues(0, maxH)
     ov.tick:SetValue(nextTick)
     ov.hot:SetMinMaxValues(0, maxH)
@@ -986,9 +1112,37 @@ local function PaintOverlay(ov, now)
     end
 end
 
+-- idle: no HoTs anywhere and every bar put away, so a pass only has to look at
+-- the frames that draw incoming direct heals.
+local idle = false
+
 local function PaintAll()
     local now = GetTime()
-    for _, ov in pairs(overlays) do PaintOverlay(ov, now) end
+    for guid, pf in pairs(pendingFlash) do
+        if now - pf.at > FLASH_WINDOW then pendingFlash[guid] = nil end
+    end
+    local busy = db.enabled and (testMode or next(hots) ~= nil or next(pendingFlash) ~= nil)
+    if busy or not idle then
+        for _, ov in pairs(overlays) do PaintOverlay(ov, now) end
+        idle = not busy
+    elseif db.enabled and db.petDirect then
+        for _, ov in ipairs(petOverlays) do PaintOverlay(ov, now) end
+    end
+end
+
+-- Paint only the frames showing guid (as of the last pass).
+local function PaintGUID(guid)
+    if idle then return PaintAll() end
+    local now = GetTime()
+    for _, ov in pairs(overlays) do
+        if ov.guid == guid then PaintOverlay(ov, now) end
+    end
+end
+
+-- A setting changed: go over every frame once, idle or not.
+local function Repaint()
+    idle = false
+    PaintAll()
 end
 
 ------------------------------------------------------------------------------
@@ -1003,11 +1157,12 @@ f:SetScript("OnUpdate", function(_, dt)
     scanElapsed = scanElapsed + dt
     if scanElapsed >= 1 then
         scanElapsed = 0
-        ScanButtons()
+        PruneHots(GetTime())
+        if db and db.enabled then ScanButtons() end
     end
     if paintElapsed >= 0.1 then
         paintElapsed = 0
-        PaintAll()
+        if db then PaintAll() end
     end
 end)
 
@@ -1041,19 +1196,22 @@ local function Show(v)
     return tostring(v)
 end
 
--- Saved in db.castLog (last 10) so a report needs only a /reload.
+-- Saved in db.castLog (last 10) so a report needs only a /reload. Units and
+-- frames are only written down for casts with a hidden target name (pets in
+-- combat, the hard case) and while tracing.
 local function UnitInfo(u)
     if not UnitExists(u) then return nil end
     return string.format("name=%s guid=%s", Show(UnitName(u)), Show(UnitGUID(u)))
 end
 
-local function LogCast(lc)
+local function LogCast(lc, full)
     if not db then return end
-    local units = {}
-    for _, u in ipairs({ "target", "mouseover", "pet", "partypet1", "partypet2", "partypet3", "partypet4" }) do
-        units[u] = UnitInfo(u)
+    if full then
+        lc.units = {}
+        for _, u in ipairs({ "target", "mouseover", "pet", "partypet1", "partypet2", "partypet3", "partypet4" }) do
+            lc.units[u] = UnitInfo(u)
+        end
     end
-    lc.units = units
     lc.combat = InCombatLockdown() and true or false
     db.castLog = db.castLog or {}
     table.insert(db.castLog, 1, lc)
@@ -1061,14 +1219,20 @@ local function LogCast(lc)
 end
 
 local function OnCastSent(targetName, castGUID, spellID)
-    if not HotName(spellID) then return end
-    lastCast = { spell = HotName(spellID), target = Show(targetName), result = "sent, no SUCCEEDED yet" }
-    LogCast(lastCast)
+    local name = HotName(spellID)
+    if not name then return end
+    local lc = { spell = name, target = Show(targetName), result = "sent, no SUCCEEDED yet" }
+    lastCast = lc
+    LogCast(lc, tracing or issecret(targetName))
     if issecret(castGUID) or not castGUID then
-        lastCast.result = "cast id " .. Show(castGUID)
+        lc.result = "cast id " .. Show(castGUID)
         return
     end
-    local entry = { name = targetName }
+    local now = GetTime()
+    for id, e in pairs(pendingCasts) do
+        if now - e.at > 15 then pendingCasts[id] = nil end -- interrupted or failed
+    end
+    local entry = { name = targetName, at = now, lc = lc }
     -- In combat the name is secret when the target isn't a player (pets).
     -- Find the unit now, while the mouse is still where the cast came from.
     if issecret(targetName) then
@@ -1153,7 +1317,7 @@ local function OnCastSucceeded(castGUID, spellID)
     if issecret(castGUID) or not castGUID then return end
     local entry = pendingCasts[castGUID]
     pendingCasts[castGUID] = nil
-    local lc = lastCast or {}
+    local lc = entry and entry.lc or lastCast or {}
     lastCast = lc
     lc.spell = name
     -- No target name means an untargeted (e.g. party-wide) cast: skip it
@@ -1175,27 +1339,28 @@ local function OnCastSucceeded(castGUID, spellID)
     lc.result = string.format("tracked on %s%s: %d over %ss", unit, lc.via and (" (via " .. lc.via .. ")") or "",
         total, tostring(dur))
     -- Which of our frames show this unit, for reports: "cat unit shown/hidden".
-    local frames = {}
-    for btn, ov in pairs(overlays) do
-        local u = OverlayUnit(btn)
-        if type(u) == "string" and UnitExists(u) and PlainGUID(u) == guid then
-            frames[#frames + 1] = string.format("%s %s %s %s", ov.cat, u, btn:GetName() or "unnamed",
-                btn:IsVisible() and "visible" or "hidden")
+    if lc.units then
+        local frames, pets = {}, 0
+        for btn, ov in pairs(overlays) do
+            if ov.cat == "pet" then pets = pets + 1 end
+            local u = OverlayUnit(btn)
+            if type(u) == "string" and UnitExists(u) and PlainGUID(u) == guid then
+                frames[#frames + 1] = string.format("%s %s %s %s", ov.cat, u, btn:GetName() or "unnamed",
+                    btn:IsVisible() and "visible" or "hidden")
+            end
         end
+        lc.frames = #frames > 0 and frames or "none"
+        lc.petFrames = pets
     end
-    lc.frames = #frames > 0 and frames or "none"
-    local pets = 0
-    for _, ov in pairs(overlays) do if ov.cat == "pet" then pets = pets + 1 end end
-    lc.petFrames = pets
     local now = GetTime()
     StartHot(guid, name, spellID, now, dur, total, tick)
-    ShareStart(guid, spellID, total, dur, tick or DEFAULT_TICK, 0)
+    ShareStart(guid, spellID, total, dur, tick or DEFAULT_TICK, now)
     if IsWildGrowth(name) then
         local others = WildGrowthUnits(unit)
         for _, u in ipairs(others) do
             local g = PlainGUID(u)
             StartHot(g, name, spellID, now, dur, total, tick)
-            ShareStart(g, spellID, total, dur, tick or DEFAULT_TICK, 0)
+            ShareStart(g, spellID, total, dur, tick or DEFAULT_TICK, now)
         end
         lc.result = lc.result .. string.format(", plus %d party member(s)", #others)
     end
@@ -1209,6 +1374,41 @@ local function OnCastSucceeded(castGUID, spellID)
             name, spellID, unit, guid:sub(-8), tostring(InCombatLockdown()), total, dur,
             h.ticks, total / h.ticks, h.tick, table.concat(due, " +"))
     end
+    PaintAll() -- show it now, not on the next pass
+end
+
+-- Several of these events come in bursts (a gear swap, people joining): do
+-- the work once, delay seconds after the first.
+local queued = {}
+
+local function Soon(key, delay, fn)
+    if queued[key] then return end
+    queued[key] = true
+    C_Timer.After(delay, function()
+        queued[key] = nil
+        fn()
+    end)
+end
+
+local needPrewarm = false
+
+local function PrewarmSoon()
+    Soon("prewarm", 0.5, function()
+        needPrewarm = InCombatLockdown() and true or false -- then after combat
+        if not needPrewarm then PrewarmSpells() end
+    end)
+end
+
+-- Units whose buffs are worth reading. The same unit's events under other
+-- names (target, nameplates) only repeat these.
+local AURA_UNITS = { player = true, pet = true }
+for i = 1, 4 do
+    AURA_UNITS["party" .. i] = true
+    AURA_UNITS["partypet" .. i] = true
+end
+for i = 1, 40 do
+    AURA_UNITS["raid" .. i] = true
+    AURA_UNITS["raidpet" .. i] = true
 end
 
 f:RegisterEvent("ADDON_LOADED")
@@ -1273,6 +1473,8 @@ f:SetScript("OnEvent", function(_, event, a1, a2, a3, a4)
     elseif event == "CHAT_MSG_ADDON" then
         OnAddonMessage(a1, a2, a3, a4)
     elseif event == "UNIT_HEALTH" then
+        -- By far the most frequent event: leave at once with no HoTs up.
+        if not tracing and next(hots) == nil then return end
         if issecret(a1) or type(a1) ~= "string" then return end
         local guid = PlainGUID(a1)
         if tracing and guid and traceUntil[guid] then
@@ -1287,35 +1489,38 @@ f:SetScript("OnEvent", function(_, event, a1, a2, a3, a4)
         -- same frame the HP rises.
         if not guid or not hots[guid] then return end
         if OnHealthEvent(guid, GetTime()) then
-            PaintAll()
+            PaintGUID(guid)
         else
             -- Not a tick: just remember the new health, so a tick's flash
             -- starts from exactly where the HP was before that tick.
             for _, ov in pairs(overlays) do
-                local u = OverlayUnit(ov.button)
-                if type(u) == "string" and PlainGUID(u) == guid then
-                    ov.prevHP = UnitHealth(u)
+                if ov.guid == guid then
+                    local u = OverlayUnit(ov.button)
+                    if type(u) == "string" and PlainGUID(u) == guid then ov.prevHP = UnitHealth(u) end
                 end
             end
         end
     elseif event == "UNIT_AURA" then
         if issecret(a1) or type(a1) ~= "string" then return end
-        if (a1 == "player" or a1 == "pet" or a1:match("^party%d$") or a1:match("^raid%d+$")
-            or a1:match("^partypet%d$") or a1:match("^raidpet%d+$")) and AurasReadable() then
+        if AURA_UNITS[a1] and AurasReadable() then
+            local guid = PlainGUID(a1)
+            if not guid then return end
+            local had = hots[guid] ~= nil
             SyncUnitFromAuras(a1)
-            PaintAll()
+            if had or hots[guid] then PaintGUID(guid) end
         end
     elseif event == "PLAYER_REGEN_ENABLED" then
         wipe(pendingCasts)
         wipe(pendingFlash)
         C_Timer.After(0.2, SyncAllFromAuras)
+        if needPrewarm then PrewarmSoon() end
     elseif event == "GROUP_ROSTER_UPDATE" then
-        C_Timer.After(0.5, function()
-            ScanButtons()
+        Soon("roster", 0.5, function()
+            if db.enabled then ScanButtons() end
             SyncAllFromAuras()
         end)
     elseif event == "SPELLS_CHANGED" or event == "PLAYER_EQUIPMENT_CHANGED" then
-        if not InCombatLockdown() then PrewarmSpells() end
+        PrewarmSoon()
     end
 end)
 
@@ -1339,7 +1544,8 @@ HF.SHOW_LABELS = {
 
 function HF.SetEnabled(on)
     db.enabled = on and true or false
-    PaintAll()
+    if db.enabled then ScanButtons() end
+    Repaint()
 end
 
 function HF.SetAlpha(n)
@@ -1367,17 +1573,17 @@ end
 
 function HF.SetShowOthers(on)
     db.showOthers = on and true or false
-    PaintAll()
+    Repaint()
 end
 
 function HF.SetPetDirect(on)
     db.petDirect = on and true or false
-    PaintAll()
+    Repaint()
 end
 
 function HF.SetShown(key, on)
     db.show[key] = on and true or false
-    PaintAll()
+    Repaint()
 end
 
 function HF.IsTesting() return testMode end
@@ -1385,7 +1591,7 @@ function HF.IsTesting() return testMode end
 function HF.SetTest(on)
     testMode = on and true or false
     ScanButtons()
-    PaintAll()
+    Repaint()
 end
 
 -- Back to the defaults. The minimap button keeps its place and visibility.
@@ -1401,7 +1607,7 @@ function HF.ResetAll()
         end
     end
     RefreshColors()
-    PaintAll()
+    Repaint()
 end
 
 ------------------------------------------------------------------------------
@@ -1499,9 +1705,9 @@ SlashCmdList.HOTFORECAST = function(msg)
                 Show(UnitName("target")), Show(UnitGUID("target")),
                 okA and (aura and "yes" or "yes (none)") or "no"))
         end
-        Print(string.format("sharing %s, channel %s: sent %d, failed %d (last %s), received %d, unreadable %d, bad %d",
+        Print(string.format("sharing %s, channel %s: sent %d, failed %d (last %s), throttled %d, waiting %d, received %d, unreadable %d, bad %d",
             (db.share and "on" or "off") .. (db.showOthers and ", showing all" or ", showing mine"), GroupChannel() or "none", comm.sent, comm.failed,
-            comm.lastResult, comm.recv, comm.secret, comm.bad))
+            comm.lastResult, comm.throttled, #outbox, comm.recv, comm.secret, comm.bad))
         for guid, list in pairs(hots) do
             for name, h in pairs(list) do
                 Print(string.format("%s %s: %d of %d left, %d/%d ticks landed, %.1fs left, bloom %d",
@@ -1510,10 +1716,8 @@ SlashCmdList.HOTFORECAST = function(msg)
             end
         end
         for id, c in pairs(descCache) do
-            if c then
-                local okN, nm = pcall(C_Spell.GetSpellName, id)
-                Print(string.format("HoT %s (%d): %d over %ss, tick %ss",
-                    okN and type(nm) == "string" and nm or "?", id, c.total, c.dur, c.tick))
+            if c.total then
+                Print(string.format("HoT %s (%d): %d over %ss, tick %ss", SpellNameOf(id) or "?", id, c.total, c.dur, c.tick))
             end
         end
     else
